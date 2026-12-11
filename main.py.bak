@@ -1,0 +1,199 @@
+import network
+import socket
+import asyncio
+import time
+import os
+from machine import Pin, ADC, RTC
+
+# 1. Hardware & RTC Setup
+led = Pin("LED", Pin.OUT)
+temp_sensor = ADC(4)
+rtc = RTC()
+
+# 2. Access Point Setup
+ssid = "PicoW-Control"
+ap = network.WLAN(network.AP_IF)
+ap.config(essid=ssid, security=0)
+ap.active(True)
+while not ap.active():
+    pass
+AP_IP = ap.ifconfig()[0]
+
+# 3. Date/Time & Partitioned Storage Helpers
+def get_now():
+    # Returns ("YYYY-MM-DD", "HH:MM:SS")
+    y, m, d, _, hh, mm, ss, _ = rtc.datetime()
+    return f"{y:04d}-{m:02d}-{d:02d}", f"{hh:02d}:{mm:02d}:{ss:02d}:00"
+
+def read_temp():
+    v = temp_sensor.read_u16() * (3.3 / 65535)
+    return round(27 - (v - 0.706) / 0.001721, 1)
+
+def query_period(date_str, start_time, end_time, max_rows=200):
+    filename = f"{date_str}.csv"
+    if filename not in os.listdir():
+        return "<tr><td colspan='2'>No records found for this date</td></tr>"
+
+    rows = []
+    # Pad HH:MM to HH:MM:SS for exact string comparison
+    t_start = start_time + ":00" if len(start_time) == 5 else start_time
+    t_end = end_time + ":59" if len(end_time) == 5 else end_time
+
+    try:
+        with open(filename, "r") as f:
+            next(f)  # Skip header
+            for line in f:
+                parts = line.strip().split(",")
+                if len(parts) == 2:
+                    ts, val = parts[0], parts[1]
+                    if t_start <= ts <= t_end:
+                        rows.append(f"<tr><td>{ts}</td><td>{val} &deg;C</td></tr>")
+                        if len(rows) >= max_rows:
+                            break
+    except OSError:
+        return "<tr><td colspan='2'>Error reading log file</td></tr>"
+
+    return "".join(rows) if rows else "<tr><td colspan='2'>No entries in selected time range</td></tr>"
+
+# 4. Background Sensor Logger (Logs every 10s to YYYY-MM-DD.csv)
+async def log_sensor_data():
+    while True:
+        date_str, time_str = get_now()
+        filename = f"{date_str}.csv"
+        if filename not in os.listdir():
+            with open(filename, "w") as f:
+                f.write("time,temp_c\n")
+
+        with open(filename, "a") as f:
+            f.write(f"{time_str},{read_temp()}\n")
+
+        await asyncio.sleep(10)
+
+# 5. Query Parameter Parser
+def parse_params(request_line):
+    params = {}
+    if "?" in request_line:
+        query = request_line.split("?")[1].split(" ")[0]
+        for pair in query.split("&"):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                params[k] = v.replace("%3A", ":")
+    return params
+
+# 6. HTML Webpage with Date & Time Period Selector
+def web_page(led_state, q_date, q_start, q_end, rows_html):
+    status = "ON" if led_state else "OFF"
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        body {{ font-family: Arial, sans-serif; text-align: center; margin: 16px; }}
+        .box {{ border: 1px solid #ddd; padding: 12px; border-radius: 8px; max-width: 420px; margin: 12px auto; }}
+        .btn {{ display: inline-block; padding: 10px 18px; color: white; text-decoration: none; border-radius: 5px; border: none; font-size: 15px; cursor: pointer; }}
+        .on {{ background: #4CAF50; }} .off {{ background: #f44336; }} .qry {{ background: #2196F3; }}
+        input {{ padding: 6px; margin: 4px; font-size: 14px; }}
+        table {{ width: 100%; border-collapse: collapse; margin-top: 10px; }}
+        th, td {{ border: 1px solid #ddd; padding: 6px; }}
+        th {{ background: #f4f4f4; }}
+    </style>
+    <script>
+        // Silently sync Pico clock to phone/PC browser time on load
+        window.onload = function() {{
+            const d = new Date();
+            const ts = [d.getFullYear(), d.getMonth()+1, d.getDate(), d.getDay(), d.getHours(), d.getMinutes(), d.getSeconds()].join(",");
+            fetch("/sync?ts=" + ts);
+        }};
+    </script>
+</head>
+<body>
+    <div class="box">
+        <h3>LED Control ({status})</h3>
+        <a href="/?led=on" class="btn on">Turn ON</a>
+        <a href="/?led=off" class="btn off">Turn OFF</a>
+    </div>
+
+    <div class="box">
+        <h3>Lookup Time Period</h3>
+        <form method="GET" action="/">
+            Date: <input type="date" name="date" value="{q_date}"><br>
+            From: <input type="time" name="start" value="{q_start}">
+            To: <input type="time" name="end" value="{q_end}"><br>
+            <button type="submit" class="btn qry">Search Logs</button>
+        </form>
+        <table>
+            <tr><th>Time</th><th>Temperature</th></tr>
+            {rows_html}
+        </table>
+    </div>
+</body>
+</html>"""
+
+# 7. Captive Portal DNS Server
+async def run_dns_server():
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.setblocking(False)
+    udp_sock.bind(("0.0.0.0", 53))
+    ip_bytes = bytes(map(int, AP_IP.split(".")))
+    while True:
+        try:
+            data, addr = udp_sock.recvfrom(512)
+            resp = data[:2] + b"\x81\x80" + data[4:6]*2 + b"\x00\x00\x00\x00" + data[12:]
+            resp += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + ip_bytes
+            udp_sock.sendto(resp, addr)
+        except OSError:
+            await asyncio.sleep_ms(10)
+
+# 8. Async Web Server
+async def handle_http_client(reader, writer):
+    try:
+        request_line = await reader.readline()
+        if not request_line:
+            await writer.aclose()
+            return
+        req = request_line.decode("utf-8")
+        while True:
+            header = await reader.readline()
+            if not header or header == b"\r\n":
+                break
+
+        params = parse_params(req)
+
+        # Handle silent browser clock sync
+        if "/sync" in req and "ts" in params:
+            t = [int(x) for x in params["ts"].split(",")]
+            rtc.datetime((t[0], t[1], t[2], t[3], t[4], t[5], t[6], 0))
+            writer.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+
+        if params.get("led") == "on":
+            led.value(1)
+        elif params.get("led") == "off":
+            led.value(0)
+
+        today_str, _ = get_now()
+        q_date = params.get("date", today_str)
+        q_start = params.get("start", "00:00")
+        q_end = params.get("end", "23:59")
+
+        rows_html = query_period(q_date, q_start, q_end)
+        html = web_page(led.value(), q_date, q_start, q_end, rows_html)
+
+        writer.write("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n")
+        writer.write(html)
+        await writer.drain()
+    except Exception as e:
+        print("HTTP error:", e)
+    finally:
+        await writer.aclose()
+
+# 9. Run All Tasks
+async def main():
+    asyncio.create_task(run_dns_server())
+    asyncio.create_task(log_sensor_data())
+    await asyncio.start_server(handle_http_client, "0.0.0.0", 80)
+    while True:
+        await asyncio.sleep(1)
+
+asyncio.run(main())

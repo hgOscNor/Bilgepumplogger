@@ -1,102 +1,157 @@
+import os
+import uasyncio as asyncio
 import network
+from machine import RTC, ADC, Pin
 import socket
-import asyncio
-from machine import Pin
+from ujson import loads
 
-# 1. Setup Onboard LED and Open Access Point
-led = Pin("LED", Pin.OUT)
-ssid = "PicoW-Control"
+led: Pin = Pin("LED", Pin.OUT)
+rtc: RTC = RTC()
+AP_IP: str = ""
 
-ap = network.WLAN(network.AP_IF)
-ap.config(essid=ssid, security=0)
-ap.active(True)
+def access_point_setup(ssid="PicoW"):
+    ap = network.WLAN(network.AP_IF)
+    ap.config(essid=ssid, security=0)
+    ap.active(True)
+    while not ap.active():
+        pass
+    return ap.ifconfig()[0]
 
-while not ap.active():
-    pass
+# 2026-12-11T13:31:00+01:00
+def get_now():
+    """Returns the current date and time in the format ("YYYY-MM-DD", "HH:MM:SS+offset")"""
+    y, m, d, _, hh, mm, ss, _ = rtc.datetime()
+    offset = 0
+    if ".env.json" in os.listdir():
+        with open(".env.json", "r") as f:
+            env = loads(f.read())
+            offset = env.get("offset", 0)
+    return f"{y:04d}-{m:02d}-{d:02d}", f"{hh:02d}:{mm:02d}:{ss:02d}+{offset}"
 
-AP_IP = ap.ifconfig()[0]  # Typically 192.168.4.1
-print(f"Captive Portal active on '{ssid}' at http://{AP_IP}")
+async def dns_server():
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.setblocking(False)
+    udp_sock.bind(("0.0.0.0", 53))
+    ip_bytes = bytes(map(int, AP_IP.split(".")))
+    while True:
+        try:
+            data, addr = udp_sock.recvfrom(512)
+            resp = data[:2] + b"\x81\x80" + data[4:6]*2 + b"\x00\x00\x00\x00" + data[12:]
+            resp += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + ip_bytes
+            udp_sock.sendto(resp, addr)
+        except OSError:
+            await asyncio.sleep_ms(10)
 
-# 2. HTML Webpage
-def web_page(led_state):
+def parse_params(request_line):
+    params = {}
+    if "?" in request_line:
+        query = request_line.split("?")[1].split(" ")[0]
+        for pair in query.split("&"):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                params[k] = v.replace("%3A", ":")
+    return params
+
+def web_page(led_state, q_date, q_start, q_end, rows_html):
     status = "ON" if led_state else "OFF"
-    color = "#4CAF50" if led_state else "#f44336"
     return f"""<!DOCTYPE html>
 <html>
 <head>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
-        body {{ font-family: Arial, sans-serif; text-align: center; margin-top: 50px; }}
-        .btn {{ display: inline-block; padding: 15px 30px; font-size: 20px; color: white; 
-                text-decoration: none; border-radius: 8px; margin: 10px; }}
-        .on {{ background-color: #4CAF50; }}
-        .off {{ background-color: #f44336; }}
+        body {{ font-family: Arial, sans-serif; text-align: center; margin: 16px; }}
+        .box {{ border: 1px solid #ddd; padding: 12px; border-radius: 8px; max-width: 420px; margin: 12px auto; }}
+        .btn {{ display: inline-block; padding: 10px 18px; color: white; text-decoration: none; border-radius: 5px; border: none; font-size: 15px; cursor: pointer; }}
+        .on {{ background: #4CAF50; }} .off {{ background: #f44336; }} .qry {{ background: #2196F3; }}
+        input {{ padding: 6px; margin: 4px; font-size: 14px; }}
+        table {{ width: 100%; border-collapse: collapse; margin-top: 10px; }}
+        th, td {{ border: 1px solid #ddd; padding: 6px; }}
+        th {{ background: #f4f4f4; }}
     </style>
+    <script>
+        // Silently sync Pico clock to phone/PC browser time on load
+        window.onload = function() {{
+            const d = new Date();
+            const ts = [d.getFullYear(), d.getMonth()+1, d.getDate(), d.getDay(), d.getHours(), d.getMinutes(), d.getSeconds()].join(",");
+            fetch("/sync?ts=" + ts);
+        }};
+    </script>
 </head>
 <body>
-    <h1>Pico W LED Control</h1>
-    <p>Current State: <strong style="color:{color};">{status}</strong></p>
-    <a href="/?led=on" class="btn on">Turn ON</a>
-    <a href="/?led=off" class="btn off">Turn OFF</a>
+    <div class="box">
+        <h3>LED Control ({status})</h3>
+        <a href="/?led=on" class="btn on">Turn ON</a>
+        <a href="/?led=off" class="btn off">Turn OFF</a>
+    </div>
+
+    <div class="box">
+        <h3>Lookup Time Period</h3>
+        <form method="GET" action="/">
+            Date: <input type="date" name="date" value="{q_date}"><br>
+            From: <input type="time" name="start" value="{q_start}">
+            To: <input type="time" name="end" value="{q_end}"><br>
+            <button type="submit" class="btn qry">Search Logs</button>
+        </form>
+        <table>
+            <tr><th>Time</th><th>Temperature</th></tr>
+            {rows_html}
+        </table>
+    </div>
 </body>
 </html>"""
 
-# 3. Catch-All DNS Server (Redirects all domains to AP_IP)
-async def run_dns_server():
-    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp_sock.setblocking(False)
-    udp_sock.bind(("0.0.0.0", 53))
-    ip_bytes = bytes(map(int, AP_IP.split(".")))
-
-    while True:
-        try:
-            data, addr = udp_sock.recvfrom(512)
-            # Construct a minimal DNS response pointing to AP_IP
-            transaction_id = data[:2]
-            flags = b"\x81\x80"
-            counts = data[4:6] + data[4:6] + b"\x00\x00\x00\x00"
-            query = data[12:]
-            answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + ip_bytes
-            udp_sock.sendto(transaction_id + flags + counts + query + answer, addr)
-        except OSError:
-            await asyncio.sleep_ms(10)
-
-# 4. Async HTTP Web Server
 async def handle_http_client(reader, writer):
     try:
         request_line = await reader.readline()
         if not request_line:
             await writer.aclose()
             return
-
-        request = request_line.decode("utf-8")
-        # Read remaining HTTP headers
+        req = request_line.decode("utf-8")
         while True:
             header = await reader.readline()
             if not header or header == b"\r\n":
                 break
 
-        # Toggle LED based on URL query
-        if "/?led=on" in request:
+        params = parse_params(req)
+
+        # Handle silent browser clock sync
+        if "/sync" in req and "ts" in params:
+            t = [int(x) for x in params["ts"].split(",")]
+            rtc.datetime((t[0], t[1], t[2], t[3], t[4], t[5], t[6], 0))
+            writer.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+
+        if params.get("led") == "on":
             led.value(1)
-        elif "/?led=off" in request:
+        elif params.get("led") == "off":
             led.value(0)
 
-        # Serve the control page for ANY requested path (including OS captive checks)
-        response = web_page(led.value())
+        today_str, _ = get_now()
+        q_date = params.get("date", today_str)
+        q_start = params.get("start", "00:00")
+        q_end = params.get("end", "23:59")
+
+        # rows_html = query_period(q_date, q_start, q_end)
+        rows_html = ""
+        html = web_page(led.value(), q_date, q_start, q_end, rows_html)
+
         writer.write("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n")
-        writer.write(response)
+        writer.write(html)
         await writer.drain()
     except Exception as e:
         print("HTTP error:", e)
     finally:
         await writer.aclose()
 
-# 5. Start Both Servers Together
+
 async def main():
-    asyncio.create_task(run_dns_server())
+    global AP_IP
+    AP_IP = access_point_setup(ssid="PicoW-Control")
+    asyncio.create_task(dns_server())
     await asyncio.start_server(handle_http_client, "0.0.0.0", 80)
     while True:
         await asyncio.sleep(1)
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
