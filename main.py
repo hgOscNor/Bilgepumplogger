@@ -4,6 +4,8 @@ import network
 from machine import RTC, ADC, Pin
 import socket
 from ujson import loads
+import random
+import time
 
 led: Pin = Pin("LED", Pin.OUT)
 rtc: RTC = RTC()
@@ -69,12 +71,7 @@ def web_page(led_state, q_date, q_start, q_end, rows_html):
         th {{ background: #f4f4f4; }}
     </style>
     <script>
-        // Silently sync Pico clock to phone/PC browser time on load
-        window.onload = function() {{
-            const d = new Date();
-            const ts = [d.getFullYear(), d.getMonth()+1, d.getDate(), d.getDay(), d.getHours(), d.getMinutes(), d.getSeconds()].join(",");
-            fetch("/sync?ts=" + ts);
-        }};
+
     </script>
 </head>
 <body>
@@ -144,6 +141,89 @@ async def handle_http_client(reader, writer):
     finally:
         await writer.aclose()
 
+def genarate_fake_data() -> int:
+    return random.randrange(5, 120)
+
+class storage:
+    """Class to read storage space. Takes a path as an argument."""
+
+    def __init__(self, path: str):
+    
+        stat = os.statvfs(path)
+
+        block_size = stat[0]
+        total_blocks = stat[2]
+        free_blocks = stat[3]
+
+        self.total_space = block_size * total_blocks
+        self.free_space = block_size * free_blocks
+        self.used_space = self.total_space - self.free_space
+
+    def get_free(self):
+        """Return the free space in bytes."""
+        return self.free_space
+
+    def get_used(self):
+        """Return the used space in bytes."""
+        return self.used_space
+
+    def get_total(self):
+        """Return the total space in bytes."""
+        return self.total_space
+
+def save_data(data: int, iso_date: str, iso_time: str, column: int) -> str:
+    """Column >= 0. Clears old log files if storage is low."""
+    if column < 0:
+        return ""
+
+    while storage("/").get_free() <= 1024 * 1024/4:  # Less than 0,25MB
+        dirs: list[str] = os.listdir()
+        earlyest_log = None
+        for dir in dirs:
+            if not dir.endswith(".csv"):
+                continue
+            try:
+                filename = dir[:-4] 
+            except ValueError:
+                continue
+            if earlyest_log is None or filename < earlyest_log:
+                earlyest_log = filename
+            if earlyest_log is not None:
+                os.remove(f"{earlyest_log}.csv")
+        
+    filename = f"{iso_date}.csv"
+    commas = "," * (column - 1)
+
+    if filename not in os.listdir():
+            with open(filename, "w") as f:
+                
+                f.write(f"{iso_time},{commas}{data}\n")
+    
+    timestamp_exists: bool
+    with open(filename, "r") as f:
+        content: str = f.read()
+        timestamps: list[str] = []
+        for line in content.splitlines():
+            if line:
+                timestamps.append(line.split(",")[0])
+        if any(timestamp == iso_date for timestamp in timestamps):
+            timestamp_exists = True
+            # Update the existing row with the new data
+            rows = content.splitlines()
+            i = 0
+            for row in rows:
+                if row.startswith(iso_date):
+                    columns = row.split(",")
+                    columns[column + 1] = str(data)
+                    updated_row = ",".join(columns)
+                    rows[i] = updated_row
+                    return filename
+                i += 1
+        else:
+            with open(filename, "a") as f:
+                        f.write(f"{iso_time},{commas}{data}\n")
+                        return filename
+    return ""
 
 async def main():
     global AP_IP
