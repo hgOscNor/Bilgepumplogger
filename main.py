@@ -176,54 +176,40 @@ def save_data(data: int, iso_date: str, iso_time: str, column: int) -> str:
     if column < 0:
         return ""
 
-    while storage("/").get_free() <= 1024 * 1024/4:  # Less than 0,25MB
-        dirs: list[str] = os.listdir()
-        earlyest_log = None
-        for dir in dirs:
-            if not dir.endswith(".csv"):
-                continue
-            try:
-                filename = dir[:-4] 
-            except ValueError:
-                continue
-            if earlyest_log is None or filename < earlyest_log:
-                earlyest_log = filename
-            if earlyest_log is not None:
-                os.remove(f"{earlyest_log}.csv")
+    while storage("/").get_free() <= 1024 * 1024 / 4:
+        oldest_log = None
+        for entry in os.listdir():
+            if entry.endswith(".csv") and (oldest_log is None or entry < oldest_log):
+                oldest_log = entry
+        if oldest_log is None:
+            break
+        os.remove(oldest_log)
         
     filename = f"{iso_date}.csv"
-    commas = "," * (column - 1)
+    commas = "," * column
 
     if filename not in os.listdir():
             with open(filename, "w") as f:
                 
                 f.write(f"{iso_time},{commas}{data}\n")
     
-    timestamp_exists: bool
     with open(filename, "r") as f:
         content: str = f.read()
-        timestamps: list[str] = []
-        for line in content.splitlines():
-            if line:
-                timestamps.append(line.split(",")[0])
-        if any(timestamp == iso_date for timestamp in timestamps):
-            timestamp_exists = True
-            # Update the existing row with the new data
-            rows = content.splitlines()
-            i = 0
-            for row in rows:
-                if row.startswith(iso_date):
-                    columns = row.split(",")
-                    columns[column + 1] = str(data)
-                    updated_row = ",".join(columns)
-                    rows[i] = updated_row
-                    return filename
-                i += 1
-        else:
-            with open(filename, "a") as f:
-                        f.write(f"{iso_time},{commas}{data}\n")
-                        return filename
-    return ""
+    rows = content.splitlines()
+    for i, row in enumerate(rows):
+        if row and row.split(",", 1)[0] == iso_time:
+            columns = row.split(",")
+            while len(columns) <= column + 1:
+                columns.append("")
+            columns[column + 1] = str(data)
+            rows[i] = ",".join(columns)
+            with open(filename, "w") as f:
+                f.write("\n".join(rows) + "\n")
+            return filename
+
+    with open(filename, "a") as f:
+        f.write(f"{iso_time},{commas}{data}\n")
+    return filename
 
 async def main():
     global AP_IP
