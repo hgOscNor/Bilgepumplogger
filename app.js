@@ -27,7 +27,7 @@ function renderLogs(data) {
         return;
     }
     showMessage("");
-    data.logs.forEach((entry) => {
+    data.logs.forEach(entry => {
         const row = document.createElement("tr");
         const time = document.createElement("td");
         const temperature = document.createElement("td");
@@ -43,13 +43,10 @@ async function searchLogs(event) {
     if (event) {
         event.preventDefault();
     }
-    const query = new URLSearchParams({
-        date: document.getElementById("date").value,
-        start: document.getElementById("start").value,
-        end: document.getElementById("end").value
-    });
+    const start = new Date(document.getElementById("start").value);
+    const end = new Date(document.getElementById("end").value);
     try {
-        const data = await requestJson(`/api/logs?${query.toString()}`);
+        const data = await requestJson(`/api/logs?${start.toISOString()}&${end.toISOString()}`);
         renderLogs(data);
     } catch (error) {
         document.getElementById("logs").replaceChildren();
@@ -69,8 +66,13 @@ async function setLed(state) {
 async function syncClock() {
     const now = new Date();
     const timestamp = [
-        now.getFullYear(), now.getMonth() + 1, now.getDate(), now.getDay(),
-        now.getHours(), now.getMinutes(), now.getSeconds()
+        now.getFullYear(),
+        now.getMonth() + 1,
+        now.getDate(),
+        now.getDay(),
+        now.getHours(),
+        now.getMinutes(),
+        now.getSeconds(),
     ].join(",");
     try {
         const response = await fetch(`/api/sync?ts=${timestamp}`);
@@ -84,7 +86,7 @@ async function syncClock() {
 
 document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("lookup-form").addEventListener("submit", searchLogs);
-    document.querySelectorAll("[data-led]").forEach((button) => {
+    document.querySelectorAll("[data-led]").forEach(button => {
         button.addEventListener("click", () => setLed(button.dataset.led));
     });
     await syncClock();

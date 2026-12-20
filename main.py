@@ -121,6 +121,7 @@ class iso_date_time:
         while current.is_older_than_or_equal_to(other_iso_date_time_str):
             yield f"{current.year:04d}-{current.month:02d}-{current.day:02d}T{current.hour:02d}:00:00+00:00"
             current.increment_hour()
+
 class read_logs:
     """Class to read logs. Takes a start and end iso date-time as arguments."""
 
@@ -298,25 +299,6 @@ def valid_time(value):
     except ValueError:
         return False
 
-def logs_for_period(date, start, end):
-    """Return log entries with timestamps inside the requested local day period."""
-    if not valid_date(date) or not valid_time(start) or not valid_time(end):
-        raise ValueError("Invalid date or time")
-    if len(start) == 5:
-        start += ":00"
-    if len(end) == 5:
-        end += ":59"
-    start_datetime = date + "T" + start + "+00:00"
-    end_datetime = date + "T" + end + "+00:00"
-    if start_datetime > end_datetime:
-        raise ValueError("Start time must not be after end time")
-
-    logs = read_logs(start_datetime, end_datetime).get_logs()
-    entries = []
-    for timestamp in sorted(logs):
-        entries.append({"timestamp": timestamp, "values": logs[timestamp]})
-    return entries
-
 async def send_response(writer, status, content_type, body=b""):
     if isinstance(body, str):
         body = body.encode()
@@ -402,7 +384,7 @@ async def handle_http_client(reader, writer):
             start = params.get("start", "00:00")
             end = params.get("end", "23:59")
             try:
-                entries = logs_for_period(date, start, end)
+                entries = read_logs(start, end)
             except ValueError as error:
                 if str(error) == "No logs found in the specified period.":
                     await send_json(writer, 200, {
