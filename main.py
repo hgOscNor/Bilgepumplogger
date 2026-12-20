@@ -149,7 +149,6 @@ class read_logs:
         """Return the mean/average of the specified column in the logs. Column index starts at 0. Returns 0.0 if no valid data is found."""
         if column < 0:
             return 0.0
-        column += 1  # Adjust for the time column
         total = 0
         count = 0
         for data in self.logs.values():
