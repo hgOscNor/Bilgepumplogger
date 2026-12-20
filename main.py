@@ -158,7 +158,7 @@ class read_logs:
         """Return the median of the specified column in the logs. Column index starts at 0. Returns 0.0 if no valid data is found."""
         if column < 0:
             return 0.0
-        column += 1  # Adjust for the time column
+
         values = []
         for data in self.logs.values():
             if len(data) >= column and data[column] != "":
@@ -176,7 +176,7 @@ class read_logs:
         """Return the maximum of the specified column in the logs. Column index starts at 0. Returns 0.0 if no valid data is found."""
         if column < 0:
             return 0.0
-        column += 1  # Adjust for the time column
+
         
         max_value = None
         for data in self.logs.values():
@@ -190,7 +190,7 @@ class read_logs:
         """Return the minimum of the specified column in the logs. Column index starts at 0. Returns 0.0 if no valid data is found."""
         if column < 0:
             return 0.0
-        column += 1  # Adjust for the time column
+
         
         min_value = None
         for data in self.logs.values():
