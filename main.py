@@ -5,7 +5,7 @@ import uasyncio as asyncio
 import network
 from machine import RTC, ADC, Pin
 import socket
-from ujson import loads
+from ujson import dumps, loads
 import random
 import time
 
@@ -13,6 +13,11 @@ led: Pin = Pin("LED", Pin.OUT)
 rtc: RTC = RTC()
 AP_IP: str = ""
 LOG_DIR: str = "/logs"
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+}
 
 def ensure_log_dir():
     try:
@@ -244,57 +249,107 @@ def parse_params(request_line):
         for pair in query.split("&"):
             if "=" in pair:
                 k, v = pair.split("=", 1)
-                params[k] = v.replace("%3A", ":")
+                params[k] = url_decode(v)
     return params
 
-def web_page(led_state, q_date, q_start, q_end, rows_html):
-    status = "ON" if led_state else "OFF"
-    return f"""<!DOCTYPE html>
-<html>
-<head>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <style>
-        body {{ font-family: Arial, sans-serif; text-align: center; margin: 16px; }}
-        .box {{ border: 1px solid #ddd; padding: 12px; border-radius: 8px; max-width: 420px; margin: 12px auto; }}
-        .btn {{ display: inline-block; padding: 10px 18px; color: white; text-decoration: none; border-radius: 5px; border: none; font-size: 15px; cursor: pointer; }}
-        .on {{ background: #4CAF50; }} .off {{ background: #f44336; }} .qry {{ background: #2196F3; }}
-        input {{ padding: 6px; margin: 4px; font-size: 14px; }}
-        table {{ width: 100%; border-collapse: collapse; margin-top: 10px; }}
-        th, td {{ border: 1px solid #ddd; padding: 6px; }}
-        th {{ background: #f4f4f4; }}
-    </style>
-    <script>
+def url_decode(value):
+    """Decode query values without depending on CPython-only URL modules."""
+    value = value.replace("+", " ")
+    decoded = ""
+    index = 0
+    while index < len(value):
+        if value[index] == "%" and index + 2 < len(value):
+            try:
+                decoded += chr(int(value[index + 1:index + 3], 16))
+                index += 3
+                continue
+            except ValueError:
+                pass
+        decoded += value[index]
+        index += 1
+    return decoded
 
-    </script>
-</head>
-<body>
-    <div class="box">
-        <h3>LED Control ({status})</h3>
-        <a href="/?led=on" class="btn on">Turn ON</a>
-        <a href="/?led=off" class="btn off">Turn OFF</a>
-    </div>
+def valid_date(value):
+    if (len(value) != 10 or value[4] != "-" or value[7] != "-"
+            or not value[:4].isdigit() or not value[5:7].isdigit()
+            or not value[8:].isdigit()):
+        return False
+    year = int(value[:4])
+    month = int(value[5:7])
+    day = int(value[8:])
+    if month < 1 or month > 12:
+        return False
+    month_lengths = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    days_in_month = month_lengths[month - 1]
+    if month == 2 and (year % 400 == 0 or (year % 4 == 0 and year % 100 != 0)):
+        days_in_month = 29
+    return 1 <= day <= days_in_month
 
-    <div class="box">
-        <h3>Lookup Time Period</h3>
-        <form method="GET" action="/">
-            Date: <input type="date" name="date" value="{q_date}"><br>
-            From: <input type="time" name="start" value="{q_start}">
-            To: <input type="time" name="end" value="{q_end}"><br>
-            <button type="submit" class="btn qry">Search Logs</button>
-        </form>
-        <table>
-            <tr><th>Time</th><th>Temperature</th></tr>
-            {rows_html}
-        </table>
-    </div>
-</body>
-</html>"""
+def valid_time(value):
+    if len(value) not in (5, 8) or value[2] != ":":
+        return False
+    if len(value) == 8 and value[5] != ":":
+        return False
+    try:
+        hour = int(value[:2])
+        minute = int(value[3:5])
+        second = int(value[6:8]) if len(value) == 8 else 0
+        return hour < 24 and minute < 60 and second < 60
+    except ValueError:
+        return False
+
+def logs_for_period(date, start, end):
+    """Return log entries with timestamps inside the requested local day period."""
+    if not valid_date(date) or not valid_time(start) or not valid_time(end):
+        raise ValueError("Invalid date or time")
+    if len(start) == 5:
+        start += ":00"
+    if len(end) == 5:
+        end += ":59"
+    start_datetime = date + "T" + start + "+00:00"
+    end_datetime = date + "T" + end + "+00:00"
+    if start_datetime > end_datetime:
+        raise ValueError("Start time must not be after end time")
+
+    logs = read_logs(start_datetime, end_datetime).get_logs()
+    entries = []
+    for timestamp in sorted(logs):
+        entries.append({"timestamp": timestamp, "values": logs[timestamp]})
+    return entries
+
+async def send_response(writer, status, content_type, body=b""):
+    if isinstance(body, str):
+        body = body.encode()
+    reason = {200: "OK", 204: "No Content", 400: "Bad Request",
+              404: "Not Found", 500: "Internal Server Error"}.get(status, "Error")
+    headers = ("HTTP/1.1 %d %s\r\n" % (status, reason))
+    if content_type:
+        headers += "Content-Type: %s\r\n" % content_type
+    headers += "Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body)
+    writer.write(headers.encode() + body)
+    await writer.drain()
+
+async def send_json(writer, status, payload):
+    await send_response(writer, status, "application/json; charset=utf-8", dumps(payload))
+
+async def serve_static_file(writer, path):
+    file_info = STATIC_FILES.get(path)
+    if file_info is None:
+        await send_response(writer, 404, "text/plain; charset=utf-8", b"Not found")
+        return
+    filename, content_type = file_info
+    try:
+        with open(filename, "rb") as f:
+            body = f.read()
+    except OSError:
+        await send_response(writer, 404, "text/plain; charset=utf-8", b"Not found")
+        return
+    await send_response(writer, 200, content_type, body)
 
 async def handle_http_client(reader, writer):
     try:
         request_line = await reader.readline()
         if not request_line:
-            await writer.aclose()
             return
         req = request_line.decode("utf-8")
         while True:
@@ -303,32 +358,70 @@ async def handle_http_client(reader, writer):
                 break
 
         params = parse_params(req)
-
-        # Handle silent browser clock sync
-        if "/sync" in req and "ts" in params:
-            t = [int(x) for x in params["ts"].split(",")]
-            rtc.datetime((t[0], t[1], t[2], t[3], t[4], t[5], t[6], 0))
-            writer.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-            await writer.drain()
+        request = req.split()
+        method = request[0] if request else "GET"
+        path = request[1].split("?", 1)[0] if len(request) > 1 else "/"
+        if method != "GET":
+            await send_json(writer, 400, {"error": "Only GET is supported"})
             return
 
-        if params.get("led") == "on":
+        # Handle silent browser clock sync
+        if path in ("/sync", "/api/sync") and "ts" in params:
+            try:
+                t = [int(x) for x in params["ts"].split(",")]
+                if len(t) != 7:
+                    raise ValueError("Expected seven timestamp fields")
+                rtc.datetime((t[0], t[1], t[2], t[3], t[4], t[5], t[6], 0))
+            except (ValueError, IndexError):
+                await send_json(writer, 400, {"error": "Invalid timestamp"})
+                return
+            await send_response(writer, 204, None)
+            return
+
+        led_command = (params.get("state") if path == "/api/led"
+                       else params.get("led") if path == "/" else None)
+        if led_command == "on":
             led.value(1)
-        elif params.get("led") == "off":
+        elif led_command == "off":
             led.value(0)
 
-        today_str, _ = get_now()
-        q_date = params.get("date", today_str)
-        q_start = params.get("start", "00:00")
-        q_end = params.get("end", "23:59")
-
-        # rows_html = query_period(q_date, q_start, q_end)
-        rows_html = ""
-        html = web_page(led.value(), q_date, q_start, q_end, rows_html)
-
-        writer.write("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n")
-        writer.write(html)
-        await writer.drain()
+        if path == "/api/status":
+            today, _ = get_now()
+            await send_json(writer, 200, {
+                "led": "on" if led.value() else "off",
+                "date": today,
+            })
+        elif path == "/api/led":
+            if led_command not in ("on", "off"):
+                await send_json(writer, 400, {"error": "state must be on or off"})
+            else:
+                await send_json(writer, 200, {"led": led_command})
+        elif path == "/api/logs":
+            today, _ = get_now()
+            date = params.get("date", today)
+            start = params.get("start", "00:00")
+            end = params.get("end", "23:59")
+            try:
+                entries = logs_for_period(date, start, end)
+            except ValueError as error:
+                if str(error) == "No logs found in the specified period.":
+                    await send_json(writer, 200, {
+                        "date": date, "start": start, "end": end, "logs": [],
+                    })
+                else:
+                    await send_json(writer, 400, {"error": str(error)})
+            except OSError as error:
+                await send_json(writer, 500, {"error": str(error)})
+            else:
+                await send_json(writer, 200, {
+                    "date": date, "start": start, "end": end, "logs": entries,
+                })
+        elif path in STATIC_FILES:
+            await serve_static_file(writer, path)
+        elif not path.startswith("/api/"):
+            await serve_static_file(writer, "/")
+        else:
+            await send_json(writer, 404, {"error": "Not found"})
     except Exception as e:
         print("HTTP error:", e)
     finally:
