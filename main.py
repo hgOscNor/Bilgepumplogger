@@ -123,17 +123,21 @@ class read_logs:
         self.start_date_time = start_date_time
         self.end_date_time = end_date_time
         self.logs: dict[str, list[str]] = {}
-        ensure_log_dir()
+        try:
+            ensure_log_dir()
 
-        for day in iso_date_time(self.start_date_time).itarate_over_days(self.end_date_time):
-            filename = f"{day}.csv"
-            if filename in os.listdir(LOG_DIR):
-                with open(f"{LOG_DIR}/{filename}", "r") as f:
-                    for line in f:
-                        time_str, *data = line.strip().split(",")
-                        iso_date_time_str = f"{day}T{time_str}+00:00"
-                        if iso_date_time_str >= self.start_date_time and iso_date_time_str <= self.end_date_time:
-                            self.logs[iso_date_time_str] = data
+            for day in iso_date_time(self.start_date_time).itarate_over_days(self.end_date_time):
+                filename = f"{day}.csv"
+                if filename in os.listdir(LOG_DIR):
+                    with open(f"{LOG_DIR}/{filename}", "r") as f:
+                        for line in f:
+                            time_str, *data = line.strip().split(",")
+                            iso_date_time_str = f"{day}T{time_str}+00:00"
+                            if iso_date_time_str >= self.start_date_time and iso_date_time_str <= self.end_date_time:
+                                self.logs[iso_date_time_str] = data
+        except MemoryError:
+            self.logs.clear()
+            raise
         if self.logs == {}:
             raise ValueError("No logs found in the specified period.")
 
