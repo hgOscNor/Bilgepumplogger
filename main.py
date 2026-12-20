@@ -1,3 +1,5 @@
+# This is written in micropython
+
 import os
 import uasyncio as asyncio
 import network
@@ -10,6 +12,194 @@ import time
 led: Pin = Pin("LED", Pin.OUT)
 rtc: RTC = RTC()
 AP_IP: str = ""
+LOG_DIR: str = "/logs"
+
+def ensure_log_dir():
+    try:
+        os.stat(LOG_DIR)
+    except OSError:
+        os.mkdir(LOG_DIR)
+
+class storage:
+    """Class to read storage space. Takes a path as an argument."""
+
+    def __init__(self, path: str):
+        stat = os.statvfs(path)
+
+        block_size = stat[0]
+        total_blocks = stat[2]
+        free_blocks = stat[3]
+
+        self.total_space = block_size * total_blocks
+        self.free_space = block_size * free_blocks
+        self.used_space = self.total_space - self.free_space
+
+    def get_free(self):
+        """Return the free space in bytes."""
+        return self.free_space
+
+    def get_used(self):
+        """Return the used space in bytes."""
+        return self.used_space
+
+    def get_total(self):
+        """Return the total space in bytes."""
+        return self.total_space
+
+class iso_date_time:
+    """Class to convert iso date-time strings to a tuple of integers."""
+
+    def __init__(self, iso_date_time_str: str):
+        self.iso_date_time_str = iso_date_time_str
+        self.year = int(iso_date_time_str[0:4])
+        self.month = int(iso_date_time_str[5:7])
+        self.day = int(iso_date_time_str[8:10])
+        self.hour = int(iso_date_time_str[11:13])
+        self.minute = int(iso_date_time_str[14:16])
+        self.second = int(iso_date_time_str[17:19])
+        self.offset = int(iso_date_time_str[19:22])
+
+    def get_date(self) -> str:
+        """Return the date in the format YYYY-MM-DD."""
+        return f"{self.year:04d}-{self.month:02d}-{self.day:02d}"
+
+    def get_time(self) -> str:
+        """Return the time in the format HH:MM:SS."""
+        return f"{self.hour:02d}:{self.minute:02d}:{self.second:02d}"
+
+    def get_offset(self) -> str:
+        """Return the offset in the format +HH:MM."""
+        return f"{self.offset:+03d}:00"
+
+    def is_younger_than(self, iso_date_time_str: str) -> bool:
+        """Return True if self is younger than other."""
+        other = iso_date_time(iso_date_time_str)
+        return (self.year, self.month, self.day, self.hour, self.minute, self.second) > (other.year, other.month, other.day, other.hour, other.minute, other.second)
+
+    def is_older_than_or_equal_to(self, iso_date_time_str: str) -> bool:
+        """Return True if self is older than or equal to other."""
+        other = iso_date_time(iso_date_time_str)
+        return (self.year, self.month, self.day, self.hour, self.minute, self.second) <= (other.year, other.month, other.day, other.hour, other.minute, other.second)
+
+    def increment_day(self):
+        """Increment the date by one day."""
+        self.day += 1
+        month_lengths = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        days_in_month = month_lengths[self.month - 1]
+        if self.month == 2 and (self.year % 400 == 0 or (self.year % 4 == 0 and self.year % 100 != 0)):
+            days_in_month = 29
+
+        if self.day > days_in_month:
+            self.day = 1
+            self.month += 1
+            if self.month > 12:
+                self.month = 1
+                self.year += 1
+
+    def increment_hour(self):
+        """Increment the date and time by one hour."""
+        self.hour += 1
+        if self.hour > 23:
+            self.hour = 0
+            self.increment_day()
+
+    def itarate_over_days(self, other_iso_date_time_str: str):
+        """Yield iso date-time strings for each day between self and other."""
+        current = iso_date_time(self.get_date() + "T00:00:00" + self.get_offset())
+        while current.is_older_than_or_equal_to(other_iso_date_time_str):
+            yield f"{current.year:04d}-{current.month:02d}-{current.day:02d}"
+            current.increment_day()
+
+    def itareate_over_hours(self, other_iso_date_time_str: str):
+        """Yield iso date-time strings for each hour between self and other."""
+        current = iso_date_time(f"{self.get_date()}T{self.hour:02d}:00:00{self.get_offset()}")
+        while current.is_older_than_or_equal_to(other_iso_date_time_str):
+            yield f"{current.year:04d}-{current.month:02d}-{current.day:02d}T{current.hour:02d}:00:00+00:00"
+            current.increment_hour()
+class read_logs:
+    """Class to read logs. Takes a start and end iso date-time as arguments."""
+
+    def __init__(self, start_date_time: str, end_date_time: str):
+        self.start_date_time = start_date_time
+        self.end_date_time = end_date_time
+        self.logs: dict[str, list[str]] = {}
+        ensure_log_dir()
+
+        for day in iso_date_time(self.start_date_time).itarate_over_days(self.end_date_time):
+            filename = f"{day}.csv"
+            if filename in os.listdir(LOG_DIR):
+                with open(f"{LOG_DIR}/{filename}", "r") as f:
+                    for line in f:
+                        time_str, *data = line.strip().split(",")
+                        iso_date_time_str = f"{day}T{time_str}+00:00"
+                        if iso_date_time_str >= self.start_date_time and iso_date_time_str <= self.end_date_time:
+                            self.logs[iso_date_time_str] = data
+        if self.logs == {}:
+            raise ValueError("No logs found in the specified period.")
+
+    def get_logs(self) -> dict[str, list[str]]:
+        """Return the logs as a dictionary with iso date-time strings as keys and lists of data as values."""
+        return self.logs
+
+    def get_mean(self, column: int) -> float:
+        """Return the mean/average of the specified column in the logs. Column index starts at 0. Returns 0.0 if no valid data is found."""
+        if column < 0:
+            return 0.0
+        column += 1  # Adjust for the time column
+        total = 0
+        count = 0
+        for data in self.logs.values():
+            if len(data) >= column and data[column] != "":
+                total += float(data[column])
+                count += 1
+        return total / count if count > 0 else 0.0
+
+    def get_median(self, column: int) -> float:
+        """Return the median of the specified column in the logs. Column index starts at 0. Returns 0.0 if no valid data is found."""
+        if column < 0:
+            return 0.0
+        column += 1  # Adjust for the time column
+        values = []
+        for data in self.logs.values():
+            if len(data) >= column and data[column] != "":
+                values.append(float(data[column ]))
+        values.sort()
+        n = len(values)
+        if n == 0:
+            return 0.0
+        elif n % 2 == 1:
+            return values[n // 2]
+        else:
+            return (values[n // 2 - 1] + values[n // 2]) / 2
+
+    def get_max(self, column: int) -> float:
+        """Return the maximum of the specified column in the logs. Column index starts at 0. Returns 0.0 if no valid data is found."""
+        if column < 0:
+            return 0.0
+        column += 1  # Adjust for the time column
+        
+        max_value = None
+        for data in self.logs.values():
+            if len(data) >= column and data[column] != "":
+                value = float(data[column])
+                if max_value is None or value > max_value:
+                    max_value = value
+        return max_value if max_value is not None else 0.0
+
+    def get_min(self, column: int) -> float:
+        """Return the minimum of the specified column in the logs. Column index starts at 0. Returns 0.0 if no valid data is found."""
+        if column < 0:
+            return 0.0
+        column += 1  # Adjust for the time column
+        
+        min_value = None
+        for data in self.logs.values():
+            if len(data) >= column and data[column] != "":
+                value = float(data[column])
+                if min_value is None or value < min_value:
+                    min_value = value
+        return min_value if min_value is not None else 0.0
+
 
 def access_point_setup(ssid="PicoW"):
     ap = network.WLAN(network.AP_IF)
@@ -144,56 +334,31 @@ async def handle_http_client(reader, writer):
 def genarate_fake_data() -> int:
     return random.randrange(5, 120)
 
-class storage:
-    """Class to read storage space. Takes a path as an argument."""
-
-    def __init__(self, path: str):
-    
-        stat = os.statvfs(path)
-
-        block_size = stat[0]
-        total_blocks = stat[2]
-        free_blocks = stat[3]
-
-        self.total_space = block_size * total_blocks
-        self.free_space = block_size * free_blocks
-        self.used_space = self.total_space - self.free_space
-
-    def get_free(self):
-        """Return the free space in bytes."""
-        return self.free_space
-
-    def get_used(self):
-        """Return the used space in bytes."""
-        return self.used_space
-
-    def get_total(self):
-        """Return the total space in bytes."""
-        return self.total_space
-
 def save_data(data: int, iso_date: str, iso_time: str, column: int) -> str:
     """Column >= 0. Clears old log files if storage is low."""
     if column < 0:
         return ""
 
+    ensure_log_dir()
     while storage("/").get_free() <= 1024 * 1024 / 4:
         oldest_log = None
-        for entry in os.listdir():
+        for entry in os.listdir(LOG_DIR):
             if entry.endswith(".csv") and (oldest_log is None or entry < oldest_log):
                 oldest_log = entry
         if oldest_log is None:
             break
-        os.remove(oldest_log)
+        os.remove(f"{LOG_DIR}/{oldest_log}")
         
     filename = f"{iso_date}.csv"
+    filepath = f"{LOG_DIR}/{filename}"
     commas = "," * column
 
-    if filename not in os.listdir():
-            with open(filename, "w") as f:
+    if filename not in os.listdir(LOG_DIR):
+            with open(filepath, "w") as f:
                 
                 f.write(f"{iso_time},{commas}{data}\n")
     
-    with open(filename, "r") as f:
+    with open(filepath, "r") as f:
         content: str = f.read()
     rows = content.splitlines()
     for i, row in enumerate(rows):
@@ -203,11 +368,11 @@ def save_data(data: int, iso_date: str, iso_time: str, column: int) -> str:
                 columns.append("")
             columns[column + 1] = str(data)
             rows[i] = ",".join(columns)
-            with open(filename, "w") as f:
+            with open(filepath, "w") as f:
                 f.write("\n".join(rows) + "\n")
             return filename
 
-    with open(filename, "a") as f:
+    with open(filepath, "a") as f:
         f.write(f"{iso_time},{commas}{data}\n")
     return filename
 
